@@ -1,0 +1,102 @@
+name: Release StopCue
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "自定义更新说明（留空则自动生成 Release Notes）"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "标记为 Pre-release（预览版）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Validate and test before release
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('manifest.json', 'utf8'))"
+          node --check background.js
+          node --check core.js
+          node --check engine.js
+          node --check bridge.js
+          node --check popup.js
+          node --test
+
+      - name: Read and verify Chrome version from manifest.json
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -e "
+            const v = require('./manifest.json').version;
+            if (typeof v !== 'string') process.exit(1);
+            const parts = v.trim().split('.');
+            const valid =
+              parts.length >= 1 &&
+              parts.length <= 4 &&
+              parts.every((p) => /^(0|[1-9]\d*)$/.test(p) && Number(p) <= 65535) &&
+              parts.some((p) => Number(p) > 0);
+            if (!valid) {
+              console.error('Invalid Chrome extension version in manifest.json:', v);
+              process.exit(1);
+            }
+            console.log(v.trim());
+          ")
+          TAG="v${VERSION}"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Error: Tag ${TAG} already exists. Please bump version in manifest.json first." >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package clean Chrome extension zip
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist/StopCue
+          cp manifest.json background.js core.js engine.js bridge.js popup.html popup.js dist/StopCue/
+          cp -r icons dist/StopCue/
+          (cd dist && zip -rq "StopCue-${TAG}.zip" StopCue)
+          unzip -l "dist/StopCue-${TAG}.zip"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          ARGS=(
+            "$TAG"
+            "dist/StopCue-${TAG}.zip"
+            --target "$COMMIT_SHA"
+            --title "StopCue ${TAG}"
+          )
+          if [ -n "$CUSTOM_NOTES" ]; then
+            ARGS+=("--notes=$CUSTOM_NOTES")
+          else
+            ARGS+=(--generate-notes)
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${ARGS[@]}"
